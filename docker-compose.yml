@@ -1,0 +1,263 @@
+services:
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Zookeeper – required coordination service for Kafka
+  # ──────────────────────────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+    ports:
+      - "2181:2181"
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    networks:
+      - pipeline-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -ec 'exec 3<>/dev/tcp/localhost/2181; echo srvr >&3; grep -q Mode <&3'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Kafka broker
+  # ──────────────────────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      # Internal (container-to-container) listener on port 9092
+      # External (host access) listener on port 29092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_LOG_RETENTION_HOURS: 24
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - pipeline-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "kafka-topics",
+          "--bootstrap-server",
+          "localhost:9092",
+          "--list",
+        ]
+      interval: 15s
+      timeout: 15s
+      retries: 10
+      start_period: 45s
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Kafka UI – lightweight web UI for browsing topics and messages
+  # ──────────────────────────────────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    ports:
+      - "8081:8080"
+    networks:
+      - pipeline-net
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # PostgreSQL – anomaly persistence store
+  # ──────────────────────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-anomaly_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-db/init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    networks:
+      - pipeline-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-anomaly_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Producer – generates synthetic event stream → raw_events topic
+  # ──────────────────────────────────────────────────────────────────────────────
+  producer:
+    build:
+      context: ./producer
+      dockerfile: Dockerfile
+    container_name: producer
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_RAW_TOPIC:-raw_events}
+      EVENT_RATE: ${EVENT_RATE:-1.0}
+      NUM_DEVICES: ${NUM_DEVICES:-10}
+      ANOMALY_INJECTION_PROBABILITY: ${ANOMALY_INJECTION_PROBABILITY:-0.05}
+      OPENWEATHER_API_KEY: ${OPENWEATHER_API_KEY:-}
+    networks:
+      - pipeline-net
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Consumer – reads raw_events, runs rolling-window z-score detection,
+  #            publishes anomalies → anomalies topic
+  # ──────────────────────────────────────────────────────────────────────────────
+  consumer:
+    build:
+      context: ./consumer
+      dockerfile: Dockerfile
+    container_name: consumer
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INPUT_TOPIC: ${KAFKA_RAW_TOPIC:-raw_events}
+      OUTPUT_TOPIC: ${KAFKA_ANOMALIES_TOPIC:-anomalies}
+      CONSUMER_GROUP: ${CONSUMER_GROUP:-anomaly-detector-group}
+      ROLLING_WINDOW_SIZE: ${ROLLING_WINDOW_SIZE:-100}
+      Z_SCORE_THRESHOLD: ${Z_SCORE_THRESHOLD:-3.0}
+      MIN_WINDOW_SIZE: ${MIN_WINDOW_SIZE:-30}
+    networks:
+      - pipeline-net
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Sink – reads anomalies topic and persists records to PostgreSQL
+  # ──────────────────────────────────────────────────────────────────────────────
+  sink:
+    build:
+      context: ./sink
+      dockerfile: Dockerfile
+    container_name: sink
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_ANOMALIES_TOPIC:-anomalies}
+      CONSUMER_GROUP: ${SINK_CONSUMER_GROUP:-anomaly-sink-group}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-anomaly_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    networks:
+      - pipeline-net
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Dashboard – Streamlit real-time anomaly visualisation
+  # ──────────────────────────────────────────────────────────────────────────────
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: dashboard
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-anomaly_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      REFRESH_INTERVAL: ${DASHBOARD_REFRESH_INTERVAL:-5}
+    ports:
+      - "8501:8501"
+    networks:
+      - pipeline-net
+
+  # ──────────────────────────────────────────────────────────────────────────────
+  # Grafana – optional BI dashboard backed by the same PostgreSQL instance
+  # ──────────────────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: grafana
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_HTTP_PORT: 3000
+      # Pass Postgres creds for provisioning interpolation
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-anomaly_db}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "3001:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    networks:
+      - pipeline-net
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Named volumes
+# ────────────────────────────────────────────────────────────────────────────────
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  kafka-data:
+  postgres-data:
+  grafana-data:
+
+# ────────────────────────────────────────────────────────────────────────────────
+# Networks
+# ────────────────────────────────────────────────────────────────────────────────
+networks:
+  pipeline-net:
+    driver: bridge

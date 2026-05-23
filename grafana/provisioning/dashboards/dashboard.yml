@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  - name: Anomaly Detection
+    orgId: 1
+    folder: "Anomaly Detection Pipeline"
+    folderUid: anomaly-folder
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false
